@@ -16,8 +16,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 type Store struct {
@@ -84,7 +82,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", storeDSN(path))
+	db, err := sql.Open(sqliteDriver, storeDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -102,18 +100,6 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 		return nil, err
 	}
 	return s, nil
-}
-
-// storeDSN appends the connection pragmas the driver applies to every pooled
-// connection. busy_timeout is per-connection (so it must live here, not in a
-// one-off Exec), journal_mode=WAL is persisted on the database file, and
-// foreign_keys is per-connection too.
-func storeDSN(path string) string {
-	sep := "?"
-	if strings.Contains(path, "?") {
-		sep = "&"
-	}
-	return path + sep + "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
 }
 
 func (s *Store) Close() error {
