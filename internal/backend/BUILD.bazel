@@ -1,0 +1,31 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# Read by //live:live_test.
+exports_files(["server.go"])
+
+go_library(
+    name = "backend",
+    srcs = [
+        "demo_board.go",
+        "github_app.go",
+        "server.go",
+    ],
+    importpath = "moul.io/depviz/v4/internal/backend",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//internal/core",
+        "//live",
+    ],
+)
+
+go_test(
+    name = "backend_test",
+    srcs = [
+        "demo_board_test.go",
+        "server_apply_test.go",
+        "server_basicauth_test.go",
+        "server_test.go",
+    ],
+    embed = [":backend"],
+    deps = ["//internal/core"],
+)

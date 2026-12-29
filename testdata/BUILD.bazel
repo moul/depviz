@@ -1,0 +1,15 @@
+# Fixtures read by tests as ../../testdata and by the e2e tests.
+# By hand: gazelle never generates rules for a testdata directory.
+filegroup(
+    name = "testdata",
+    srcs = glob(
+        ["**"],
+        exclude = ["BUILD.bazel"],
+    ),
+    visibility = ["//:__subpackages__"],
+)
+
+exports_files(
+    ["simple/events.jsonl"],
+    visibility = ["//e2e:__pkg__"],
+)

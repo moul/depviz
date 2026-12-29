@@ -1,0 +1,54 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+# Read by //live:live_test.
+exports_files(["store.go"])
+
+go_library(
+    name = "core",
+    srcs = [
+        "account.go",
+        "board_status.go",
+        "brief.go",
+        "driver_cgo.go",
+        "driver_modernc.go",
+        "export.go",
+        "github.go",
+        "html.go",
+        "model.go",
+        "sqlite_info.go",
+        "store.go",
+    ],
+    importpath = "moul.io/depviz/v4/internal/core",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "@com_github_mattn_go_sqlite3//:go-sqlite3",
+        "@org_modernc_sqlite//:sqlite",
+    ],
+)
+
+go_test(
+    name = "core_test",
+    srcs = [
+        "account_test.go",
+        "board_status_test.go",
+        "driver_cgo_test.go",
+        "driver_test.go",
+        "export_test.go",
+        "github_test.go",
+        "golden_test.go",
+        "store_patch_test.go",
+        "store_test.go",
+    ],
+    data = ["//testdata"],  # keep
+    embed = [":core"],
+)
+
+# By hand: the same suite on SQLite in C (mattn/go-sqlite3). gotags is a
+# transition, so core and its deps are rebuilt with cgo_sqlite.
+go_test(
+    name = "core_cgo_test",
+    srcs = glob(["*_test.go"]),
+    data = ["//testdata"],
+    embed = [":core"],
+    gotags = ["cgo_sqlite"],
+)

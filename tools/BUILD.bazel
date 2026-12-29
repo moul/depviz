@@ -1,0 +1,27 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# By hand: no Go code here.
+
+genrule(
+    name = "go_mod_drift_script",
+    srcs = ["go_mod_drift_test.sh"],
+    outs = ["go_mod_drift.sh"],
+    cmd = "cp $< $@ && chmod +x $@",
+    executable = True,
+)
+
+# Fails when Bazel's Go dependencies differ from go.mod (see the script).
+sh_test(
+    name = "go_mod_drift_test",
+    srcs = [":go_mod_drift_script"],
+    args = [
+        "$(rootpath //:go.mod)",
+        "$(rootpath //:MODULE.bazel.lock)",
+        "$(rootpath go_mod_drift.allow)",
+    ],
+    data = [
+        "go_mod_drift.allow",
+        "//:MODULE.bazel.lock",
+        "//:go.mod",
+    ],
+)

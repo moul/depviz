@@ -1,0 +1,20 @@
+load("@gazelle//:def.bzl", "gazelle", "gazelle_test")
+
+# gazelle:prefix moul.io/depviz/v4
+# Without this, gazelle drops driver_cgo.go and go-sqlite3. With it, both
+# driver files are listed and rules_go picks one per target from gotags.
+# gazelle:build_tags cgo_sqlite
+gazelle(name = "gazelle")
+
+# Read by //tools:go_mod_drift_test.
+exports_files([
+    "MODULE.bazel.lock",
+    "go.mod",
+])
+
+# Fails when a BUILD file is out of date with the Go sources (new import,
+# new file): run bazel run //:gazelle.
+gazelle_test(
+    name = "gazelle_test",
+    workspace = "//:BUILD.bazel",
+)

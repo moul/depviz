@@ -1,0 +1,2 @@
+# Read by //live:live_test.
+exports_files(["meta-repo-strategy.md"])

@@ -1,0 +1,32 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+# Read by //live:live_test.
+exports_files(["main.go"])
+
+go_library(
+    name = "depviz_lib",
+    srcs = ["main.go"],
+    importpath = "moul.io/depviz/v4/cmd/depviz",
+    visibility = ["//e2e:__pkg__"],
+    deps = [
+        "//internal/backend",
+        "//internal/core",
+        "//live",
+    ],
+)
+
+go_binary(
+    name = "depviz",
+    embed = [":depviz_lib"],
+    # By hand (gazelle keeps both): SQLite in C, version from git describe.
+    gotags = ["cgo_sqlite"],
+    pure = "off",
+    visibility = ["//visibility:public"],
+    x_defs = {"main.version": "{STABLE_GIT_VERSION}"},
+)
+
+go_test(
+    name = "depviz_test",
+    srcs = ["basicauth_test.go"],
+    embed = [":depviz_lib"],
+)

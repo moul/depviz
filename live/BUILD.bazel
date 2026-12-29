@@ -1,0 +1,38 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "live",
+    srcs = ["static.go"],
+    embedsrcs = [
+        "app/app.js",
+        "app/favicon.png",
+        "app/favicon.svg",
+        "app/index.html",
+        "app/logo-512.png",
+        "app/logo.svg",
+        "app/sample.depviz",
+        "app/sample.events.jsonl",
+        "app/style.css",
+        "site/favicon.png",
+        "site/favicon.svg",
+        "site/index.html",
+        "site/logo-512.png",
+        "site/logo.svg",
+        "site/site.css",
+    ],
+    importpath = "moul.io/depviz/v4/live",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "live_test",
+    srcs = ["static_test.go"],
+    # keep: the test greps these sources as ../<path>.
+    data = [
+        "//cmd/depviz:main.go",
+        "//docs:meta-repo-strategy.md",
+        "//internal/backend:server.go",
+        "//internal/core:store.go",
+    ],
+    embed = [":live"],
+)

@@ -18,3 +18,5 @@ depviz.db
 packrd/
 *-packr.go
 node_modules/
+/bazel-*
+/user.bazelrc

@@ -1,0 +1,102 @@
+load("@bazel_lib//lib:transitions.bzl", "platform_transition_binary")
+load("@rules_go//go:def.bzl", "go_binary")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# By hand; gazelle would drop the srcs-less go_binary below.
+# gazelle:ignore
+
+# Same code as //cmd/depviz, forced static. Manual: on the glibc host lld
+# finds no static libc, so //... must not build it for the host.
+go_binary(
+    name = "depviz_static",
+    embed = ["//cmd/depviz:depviz_lib"],
+    gotags = ["cgo_sqlite"],
+    pure = "off",
+    static = "on",
+    tags = ["manual"],
+    x_defs = {"main.version": "{STABLE_GIT_VERSION}"},
+)
+
+# The version the binaries must print, read from the same status file.
+genrule(
+    name = "want_version",
+    outs = ["want_version.txt"],
+    cmd = "sed -n 's/^STABLE_GIT_VERSION //p' bazel-out/stable-status.txt > $@",
+    stamp = 1,
+)
+
+# Copy so the scripts are executable whatever the checkout mode.
+[genrule(
+    name = s + "_script",
+    srcs = [s + "_test.sh"],
+    outs = [s + ".sh"],
+    cmd = "cp $< $@ && chmod +x $@",
+    executable = True,
+) for s in [
+    "run",
+    "file",
+]]
+
+# Static musl binaries, run: name -> (platform, file arch, runner).
+RUN = {
+    "linux_amd64_musl": ("@llvm//platforms:linux_amd64_musl", "x86-64", ""),
+    "linux_arm64_musl": ("@llvm//platforms:linux_arm64_musl", "aarch64", "qemu-aarch64"),
+}
+
+[platform_transition_binary(
+    name = "depviz_" + name,
+    binary = ":depviz_static",
+    tags = ["manual"],
+    target_platform = plat,
+) for name, (plat, _, _) in RUN.items()]
+
+# file (and qemu-aarch64) must be on PATH: --test_env=PATH, so manual.
+[sh_test(
+    name = name + "_run_test",
+    srcs = [":run_script"],
+    args = [
+        "$(rootpath :depviz_%s)" % name,
+        arch,
+        "$(rootpath //testdata:simple/events.jsonl)",
+        "$(rootpath :want_version)",
+    ] + ([runner] if runner else []),
+    data = [
+        ":depviz_" + name,
+        ":want_version",
+        "//testdata:simple/events.jsonl",
+    ],
+    tags = ["manual"],
+) for name, (_, arch, runner) in RUN.items()]
+
+# Build-only targets, default (dynamic) link: name -> (platform, file pattern).
+CROSS = {
+    "linux_amd64": ("@llvm//platforms:linux_amd64", "x86-64, version 1 (SYSV), dynamically"),
+    "linux_arm64": ("@llvm//platforms:linux_arm64", "ARM aarch64, version 1 (SYSV), dynamically"),
+    "macos_arm64": ("@llvm//platforms:macos_arm64", "Mach-O 64-bit arm64"),
+    "macos_amd64": ("@llvm//platforms:macos_amd64", "Mach-O 64-bit x86_64"),
+    "windows_amd64": ("@llvm//platforms:windows_amd64", "PE32+ executable (console) x86-64"),
+}
+
+[platform_transition_binary(
+    name = "depviz_" + name,
+    binary = "//cmd/depviz",
+    tags = ["manual"],
+    target_platform = plat,
+) for name, (plat, _) in CROSS.items()]
+
+[sh_test(
+    name = name + "_file_test",
+    srcs = [":file_script"],
+    args = [
+        "$(rootpath :depviz_%s)" % name,
+        pattern,
+    ],
+    data = [":depviz_" + name],
+    tags = ["manual"],
+) for name, (_, pattern) in CROSS.items()]
+
+test_suite(
+    name = "e2e",
+    tags = ["manual"],
+    tests = [name + "_run_test" for name in RUN] + [name + "_file_test" for name in CROSS],
+)
