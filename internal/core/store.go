@@ -312,6 +312,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
+		// Snapshot, BoardMetrics and node deletes look source refs up by
+		// node; without this every board page scans source_refs per node.
+		`CREATE INDEX IF NOT EXISTS source_refs_node ON source_refs(node_id)`,
+		// BoardSyncState runs on every metrics poll and events only grows.
+		`CREATE INDEX IF NOT EXISTS events_type_object ON events(type, object_id)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -664,13 +669,10 @@ func (s *Store) BoardList(ctx context.Context) ([]Board, error) {
 	return boards, rows.Err()
 }
 
-func (s *Store) BoardMetrics(ctx context.Context, boardID string) (BoardMetrics, error) {
-	if boardID == "" {
-		boardID = DefaultBoardID
-	}
-	var m BoardMetrics
-	var latestNode string
-	err := s.db.QueryRowContext(ctx, `SELECT
+// The queries below join source_refs on node_id; store_index_test.go checks
+// that their plans use source_refs_node instead of scanning the table.
+const (
+	boardMetricsNodesSQL = `SELECT
 			COUNT(DISTINCT n.id),
 			COUNT(DISTINCT CASE WHEN lower(n.state) NOT IN ('closed', 'done', 'merged', 'cancelled', 'canceled', 'resolved', 'rejected') THEN n.id END),
 			COUNT(DISTINCT CASE WHEN lower(n.state) IN ('closed', 'done', 'merged', 'cancelled', 'canceled', 'resolved', 'rejected') THEN n.id END),
@@ -680,7 +682,30 @@ func (s *Store) BoardMetrics(ctx context.Context, boardID string) (BoardMetrics,
 		FROM board_items bi
 		JOIN nodes n ON n.id = bi.node_id
 		LEFT JOIN source_refs sr ON sr.node_id = n.id
-		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')`, LocalSourceID, boardID).Scan(&m.Items, &m.Open, &m.Closed, &m.Local, &m.External, &latestNode)
+		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')`
+	snapshotNodesSQL = `SELECT
+			n.id, n.kind, n.title, n.state, n.owner, n.data_json, n.updated_at,
+			bi.role, bi.local_state,
+			COALESCE(sr.url, ''), COALESCE(sr.source_id, ''), COALESCE(sr.external_id, '')
+		FROM board_items bi
+		JOIN nodes n ON n.id = bi.node_id
+		LEFT JOIN source_refs sr ON sr.node_id = n.id
+		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')
+		GROUP BY n.id
+		ORDER BY n.updated_at DESC, n.id`
+	deleteSourceRefsByNodeSQL = `DELETE FROM source_refs WHERE node_id = ?`
+	boardSyncStateSQL         = `SELECT data_json, observed_at FROM events
+		WHERE type = 'depviz.board_sync.v1' AND object_id = ?
+		ORDER BY observed_at DESC, seq DESC LIMIT 1`
+)
+
+func (s *Store) BoardMetrics(ctx context.Context, boardID string) (BoardMetrics, error) {
+	if boardID == "" {
+		boardID = DefaultBoardID
+	}
+	var m BoardMetrics
+	var latestNode string
+	err := s.db.QueryRowContext(ctx, boardMetricsNodesSQL, LocalSourceID, boardID).Scan(&m.Items, &m.Open, &m.Closed, &m.Local, &m.External, &latestNode)
 	if err != nil {
 		return BoardMetrics{}, err
 	}
@@ -711,9 +736,7 @@ func (s *Store) BoardSyncState(ctx context.Context, boardID string) (time.Time, 
 	}
 	var payload string
 	var observed string
-	err := s.db.QueryRowContext(ctx, `SELECT data_json, observed_at FROM events
-		WHERE type = 'depviz.board_sync.v1' AND object_id = ?
-		ORDER BY observed_at DESC, seq DESC LIMIT 1`, boardID).Scan(&payload, &observed)
+	err := s.db.QueryRowContext(ctx, boardSyncStateSQL, boardID).Scan(&payload, &observed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, "never", "", nil
 	}
@@ -1402,7 +1425,7 @@ func (s *Store) RemoveNodeFromBoard(ctx context.Context, boardID, nodeID string)
 	if isLocal {
 		var count int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_items WHERE node_id = ?`, nodeID).Scan(&count); err == nil && count == 0 {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM source_refs WHERE node_id = ?`, nodeID)
+			_, _ = s.db.ExecContext(ctx, deleteSourceRefsByNodeSQL, nodeID)
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, nodeID)
 		}
 	}
@@ -1577,16 +1600,7 @@ func (s *Store) Snapshot(ctx context.Context, boardID string) (Snapshot, error) 
 	if err != nil {
 		return Snapshot{}, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT
-			n.id, n.kind, n.title, n.state, n.owner, n.data_json, n.updated_at,
-			bi.role, bi.local_state,
-			COALESCE(sr.url, ''), COALESCE(sr.source_id, ''), COALESCE(sr.external_id, '')
-		FROM board_items bi
-		JOIN nodes n ON n.id = bi.node_id
-		LEFT JOIN source_refs sr ON sr.node_id = n.id
-		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')
-		GROUP BY n.id
-		ORDER BY n.updated_at DESC, n.id`, boardID)
+	rows, err := s.db.QueryContext(ctx, snapshotNodesSQL, boardID)
 	if err != nil {
 		return Snapshot{}, err
 	}

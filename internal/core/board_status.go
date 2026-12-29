@@ -188,11 +188,13 @@ func (s *Store) RecordBoardStatusHistogram(ctx context.Context, boardID string, 
 	return s.RecordEvent(ctx, "depviz.board_status_histogram.v1", boardID, payload)
 }
 
+const boardStatusCountsSQL = `SELECT data_json FROM events
+		WHERE type = ? AND object_id = ?
+		ORDER BY seq DESC LIMIT 1`
+
 func (s *Store) lastBoardStatusCounts(ctx context.Context, boardID string) map[string]int {
 	var payload string
-	err := s.db.QueryRowContext(ctx, `SELECT data_json FROM events
-		WHERE type = ? AND object_id = ?
-		ORDER BY seq DESC LIMIT 1`, "depviz.board_status_histogram.v1", boardID).Scan(&payload)
+	err := s.db.QueryRowContext(ctx, boardStatusCountsSQL, "depviz.board_status_histogram.v1", boardID).Scan(&payload)
 	if err != nil {
 		return nil
 	}
