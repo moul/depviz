@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -39,6 +40,13 @@ func run(ctx context.Context, args []string) error {
 	switch cmd {
 	case "help", "-h", "--help":
 		usage()
+		return nil
+	case "version", "--version":
+		driver, sqliteVersion, err := core.SQLiteInfo(ctx)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("depviz %s sqlite=%s/%s\n", versionString(), driver, sqliteVersion)
 		return nil
 	case "init":
 		s, err := core.OpenStore(ctx, dbPath)
@@ -512,10 +520,26 @@ func envDefault(key, fallback string) string {
 	return fallback
 }
 
+// version is set at link time (-X main.version=..., or x_defs under Bazel).
+var version string
+
+// versionString prefers the linked version, then the module version that
+// go install pkg@version and go build record, then "dev".
+func versionString() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
 func usage() {
 	fmt.Println(`depviz - local-first work graph
 
 Usage:
+  depviz version
   depviz init
   depviz ingest events <path>
   depviz sync github owner/repo [--limit 200]
