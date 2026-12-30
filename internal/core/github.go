@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os/exec"
@@ -24,18 +25,6 @@ func SyncGitHub(ctx context.Context, s *Store, opts GitHubSyncOptions) (int, err
 	if opts.Limit <= 0 {
 		opts.Limit = 200
 	}
-	sourceID := "github:" + opts.Repo
-	if err := s.UpsertSource(ctx, Source{
-		ID:           sourceID,
-		Kind:         "github",
-		Name:         opts.Repo,
-		URL:          "https://github.com/" + opts.Repo,
-		Capabilities: `{"read":true,"write":"via-gh-later"}`,
-		Sync:         `{"tool":"gh"}`,
-		UpdatedAt:    nowUTC(),
-	}); err != nil {
-		return 0, err
-	}
 	issues, err := ghList[ghIssue](ctx, "issue", opts.Repo, opts.Limit)
 	if err != nil {
 		return 0, err
@@ -44,68 +33,110 @@ func SyncGitHub(ctx context.Context, s *Store, opts GitHubSyncOptions) (int, err
 	if err != nil {
 		return 0, err
 	}
-	count := 0
-	for _, issue := range issues {
-		id := fmt.Sprintf("gh:%s#%d", opts.Repo, issue.Number)
-		body := issue.Body
-		payload := githubPayload("issue", opts.Repo, issue.Number, issue.LabelNames(), issue.AssigneeNames(), body)
-		n := Node{
-			ID:        id,
-			Kind:      "issue",
-			Title:     issue.Title,
-			State:     strings.ToLower(issue.State),
-			Owner:     first(issue.AssigneeNames()),
-			DataJSON:  payload,
-			UpdatedAt: parseGitHubTime(issue.UpdatedAt),
-		}
-		if err := s.UpsertNode(ctx, n); err != nil {
-			return count, err
-		}
-		if err := s.UpsertSourceRef(ctx, id, sourceID, fmt.Sprintf("#%d", issue.Number), issue.URL); err != nil {
-			return count, err
-		}
-		if err := s.AddNodeToBoard(ctx, DefaultBoardID, id, "issue", ""); err != nil {
-			return count, err
-		}
-		count++
-		for _, edge := range extractDependencyEdges(opts.Repo, id, body) {
-			if _, err := s.AddEdgeWithConfidence(ctx, DefaultBoardID, edge.From, edge.To, edge.Kind, "github-inferred", edge.Confidence, edge); err != nil {
-				return count, err
+	return importGitHubItems(ctx, s, opts.Repo, issues, prs)
+}
+
+// githubImportBatch is the number of cards written per transaction. One
+// commit per batch instead of per statement; small enough that the write
+// lock stays well under the 5s busy_timeout other writers wait for.
+var githubImportBatch = 500
+
+type githubCard struct {
+	node       Node
+	externalID string
+	url        string
+	body       string
+}
+
+// importGitHubItems writes fetched issues and pull requests in batches of
+// githubImportBatch cards, each batch in one transaction. A failure rolls
+// back the current batch and keeps the earlier ones. Every write is an
+// upsert and there is no sync cursor, so running the sync again completes
+// an interrupted import. It returns the number of cards committed.
+func importGitHubItems(ctx context.Context, s *Store, repo string, issues []ghIssue, prs []ghPR) (int, error) {
+	total := len(issues) + len(prs)
+	// card builds the i-th card (issues first) on demand, so payloads are
+	// not all held in memory at once.
+	card := func(i int) githubCard {
+		if i < len(issues) {
+			issue := issues[i]
+			return githubCard{
+				node: Node{
+					ID:        fmt.Sprintf("gh:%s#%d", repo, issue.Number),
+					Kind:      "issue",
+					Title:     issue.Title,
+					State:     strings.ToLower(issue.State),
+					Owner:     first(issue.AssigneeNames()),
+					DataJSON:  githubPayload("issue", repo, issue.Number, issue.LabelNames(), issue.AssigneeNames(), issue.Body),
+					UpdatedAt: parseGitHubTime(issue.UpdatedAt),
+				},
+				externalID: fmt.Sprintf("#%d", issue.Number),
+				url:        issue.URL,
+				body:       issue.Body,
 			}
 		}
-	}
-	for _, pr := range prs {
-		id := fmt.Sprintf("gh:%s!%d", opts.Repo, pr.Number)
-		payload := githubPayload("pr", opts.Repo, pr.Number, pr.LabelNames(), pr.AssigneeNames(), pr.Body)
+		pr := prs[i-len(issues)]
 		state := strings.ToLower(pr.State)
 		if pr.MergedAt != "" {
 			state = "merged"
 		}
-		n := Node{
-			ID:        id,
-			Kind:      "pr",
-			Title:     pr.Title,
-			State:     state,
-			Owner:     first(pr.AssigneeNames()),
-			DataJSON:  payload,
-			UpdatedAt: parseGitHubTime(pr.UpdatedAt),
-			URL:       pr.URL,
+		return githubCard{
+			node: Node{
+				ID:        fmt.Sprintf("gh:%s!%d", repo, pr.Number),
+				Kind:      "pr",
+				Title:     pr.Title,
+				State:     state,
+				Owner:     first(pr.AssigneeNames()),
+				DataJSON:  githubPayload("pr", repo, pr.Number, pr.LabelNames(), pr.AssigneeNames(), pr.Body),
+				UpdatedAt: parseGitHubTime(pr.UpdatedAt),
+				URL:       pr.URL,
+			},
+			externalID: fmt.Sprintf("!%d", pr.Number),
+			url:        pr.URL,
+			body:       pr.Body,
 		}
-		if err := s.UpsertNode(ctx, n); err != nil {
-			return count, err
-		}
-		if err := s.UpsertSourceRef(ctx, id, sourceID, fmt.Sprintf("!%d", pr.Number), pr.URL); err != nil {
-			return count, err
-		}
-		if err := s.AddNodeToBoard(ctx, DefaultBoardID, id, "pr", ""); err != nil {
-			return count, err
-		}
-		count++
-		for _, edge := range extractDependencyEdges(opts.Repo, id, pr.Body) {
-			if _, err := s.AddEdgeWithConfidence(ctx, DefaultBoardID, edge.From, edge.To, edge.Kind, "github-inferred", edge.Confidence, edge); err != nil {
-				return count, err
+	}
+	sourceID := "github:" + repo
+	count := 0
+	for start := 0; start < total; start += githubImportBatch {
+		end := min(start+githubImportBatch, total)
+		err := s.WithTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			ts := s.inTx(tx)
+			if err := ts.UpsertSource(ctx, Source{
+				ID:           sourceID,
+				Kind:         "github",
+				Name:         repo,
+				URL:          "https://github.com/" + repo,
+				Capabilities: `{"read":true,"write":"via-gh-later"}`,
+				Sync:         `{"tool":"gh"}`,
+				UpdatedAt:    nowUTC(),
+			}); err != nil {
+				return err
 			}
+			for i := start; i < end; i++ {
+				c := card(i)
+				if err := ts.UpsertNode(ctx, c.node); err != nil {
+					return err
+				}
+				if err := ts.UpsertSourceRef(ctx, c.node.ID, sourceID, c.externalID, c.url); err != nil {
+					return err
+				}
+				if err := ts.AddNodeToBoard(ctx, DefaultBoardID, c.node.ID, c.node.Kind, ""); err != nil {
+					return err
+				}
+				for _, edge := range extractDependencyEdges(repo, c.node.ID, c.body) {
+					if _, err := ts.AddEdgeWithConfidence(ctx, DefaultBoardID, edge.From, edge.To, edge.Kind, "github-inferred", edge.Confidence, edge); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return count, fmt.Errorf("import %s: cards %d-%d rolled back, %d committed, run the sync again to finish: %w",
+				repo, start+1, end, count, err)
 		}
+		count = end
 	}
 	return count, nil
 }

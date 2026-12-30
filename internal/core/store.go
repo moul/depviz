@@ -22,7 +22,20 @@ import (
 
 type Store struct {
 	db   *sql.DB
+	q    querier // db, or the transaction of a store returned by inTx
 	path string
+}
+
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// inTx returns a store whose node, source ref, board item, edge and event
+// writes go through tx. Only the methods on the GitHub import path use q;
+// do not call other methods on it, they would run outside tx.
+func (s *Store) inTx(tx *sql.Tx) *Store {
+	return &Store{db: s.db, q: tx, path: s.path}
 }
 
 type NodeFieldUpdate struct {
@@ -92,7 +105,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	// the remaining lock windows so concurrent runs retry instead of failing
 	// with SQLITE_BUSY. Both, plus foreign_keys, are set via the DSN so they
 	// apply to every pooled connection — not just the first one.
-	s := &Store{db: db, path: path}
+	s := &Store{db: db, q: db, path: path}
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -385,7 +398,7 @@ func (s *Store) UpsertSource(ctx context.Context, src Source) error {
 	if src.Sync == "" {
 		src.Sync = `{}`
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sources(id, kind, name, url, capabilities_json, sync_json, updated_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO sources(id, kind, name, url, capabilities_json, sync_json, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind=excluded.kind,
@@ -417,7 +430,7 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) error {
 	if n.UpdatedAt.IsZero() {
 		n.UpdatedAt = nowUTC()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO nodes(id, kind, title, state, owner, data_json, updated_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO nodes(id, kind, title, state, owner, data_json, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind=excluded.kind,
@@ -435,7 +448,7 @@ func (s *Store) UpsertSourceRef(ctx context.Context, nodeID, sourceID, externalI
 		return nil
 	}
 	id := stableID("ref", sourceID, externalID)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO source_refs(id, node_id, source_id, external_id, url, sync_cursor, last_seen_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO source_refs(id, node_id, source_id, external_id, url, sync_cursor, last_seen_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(source_id, external_id) DO UPDATE SET
 			node_id=excluded.node_id,
@@ -452,7 +465,7 @@ func (s *Store) AddNodeToBoard(ctx context.Context, boardID, nodeID, role, local
 	if role == "" {
 		role = "card"
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO board_items(board_id, node_id, role, local_state, sort_key, data_json, updated_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO board_items(board_id, node_id, role, local_state, sort_key, data_json, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(board_id, node_id) DO UPDATE SET
 			role=excluded.role,
@@ -540,7 +553,7 @@ func (s *Store) AddEdgeWithConfidence(ctx context.Context, boardID, fromID, toID
 		EvidenceJSON: evidenceJSON,
 		ObservedAt:   nowUTC(),
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO edges(id, from_id, to_id, kind, scope_board_id, confidence, authority, evidence_json, observed_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO edges(id, from_id, to_id, kind, scope_board_id, confidence, authority, evidence_json, observed_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind=excluded.kind,
@@ -589,7 +602,7 @@ func (s *Store) ensureNodeInBoard(ctx context.Context, boardID, nodeID string) e
 
 func (s *Store) nodeExists(ctx context.Context, nodeID string) (bool, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes WHERE id = ?`, nodeID).Scan(&count); err != nil {
+	if err := s.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes WHERE id = ?`, nodeID).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil
@@ -630,7 +643,7 @@ func (s *Store) availableNodeID(ctx context.Context, base string) (string, error
 
 func (s *Store) boardItemExists(ctx context.Context, boardID, nodeID string) (bool, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_items WHERE board_id = ? AND node_id = ?`, boardID, nodeID).Scan(&count); err != nil {
+	if err := s.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_items WHERE board_id = ? AND node_id = ?`, boardID, nodeID).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil
@@ -640,7 +653,7 @@ func (s *Store) RecordEvent(ctx context.Context, eventType, objectID string, pay
 	if len(payload) == 0 {
 		payload = []byte(`{}`)
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO events(type, object_id, data_json, observed_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO events(type, object_id, data_json, observed_at)
 		VALUES(?, ?, ?, ?)`, eventType, objectID, string(payload), formatTime(nowUTC()))
 	return err
 }
