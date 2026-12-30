@@ -16,7 +16,7 @@ bazel run //:gazelle                      # after adding a Go file or an import
 bazel mod tidy                            # after adding a module to go.mod
 ```
 
-The e2e tests check the stamped version, so `.bazelrc` must hold:
+The e2e tests check the stamped version, so `.bazelrc` has:
 
 ```
 common --lockfile_mode=error
@@ -32,7 +32,7 @@ module at another version than go.mod; exceptions live in
 ## Version
 
 `depviz version` prints `depviz <version> sqlite=<driver>/<SQLite version>`.
-Bazel stamps `git describe --tags --always --dirty` through
+Bazel stamps `git describe --tags --always --dirty --abbrev=12` through
 `tools/workspace_status.sh`; `go install ...@vX` gets the module version;
 a plain `go build` in a checkout prints the pseudo version go records.
 
