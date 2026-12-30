@@ -22,7 +22,20 @@ import (
 
 type Store struct {
 	db   *sql.DB
+	q    querier // db, or the transaction of a store returned by inTx
 	path string
+}
+
+type querier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// inTx returns a store whose node, source ref, board item, edge and event
+// writes go through tx. Only the methods on the GitHub import path use q;
+// do not call other methods on it, they would run outside tx.
+func (s *Store) inTx(tx *sql.Tx) *Store {
+	return &Store{db: s.db, q: tx, path: s.path}
 }
 
 type NodeFieldUpdate struct {
@@ -92,7 +105,7 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	// the remaining lock windows so concurrent runs retry instead of failing
 	// with SQLITE_BUSY. Both, plus foreign_keys, are set via the DSN so they
 	// apply to every pooled connection — not just the first one.
-	s := &Store{db: db, path: path}
+	s := &Store{db: db, q: db, path: path}
 	if err := s.Migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -312,6 +325,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL,
 			updated_at TEXT NOT NULL
 		)`,
+		// Snapshot, BoardMetrics and node deletes look source refs up by
+		// node; without this every board page scans source_refs per node.
+		`CREATE INDEX IF NOT EXISTS source_refs_node ON source_refs(node_id)`,
+		// BoardSyncState runs on every metrics poll and events only grows.
+		`CREATE INDEX IF NOT EXISTS events_type_object ON events(type, object_id)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
@@ -380,7 +398,7 @@ func (s *Store) UpsertSource(ctx context.Context, src Source) error {
 	if src.Sync == "" {
 		src.Sync = `{}`
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO sources(id, kind, name, url, capabilities_json, sync_json, updated_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO sources(id, kind, name, url, capabilities_json, sync_json, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind=excluded.kind,
@@ -412,7 +430,7 @@ func (s *Store) UpsertNode(ctx context.Context, n Node) error {
 	if n.UpdatedAt.IsZero() {
 		n.UpdatedAt = nowUTC()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO nodes(id, kind, title, state, owner, data_json, updated_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO nodes(id, kind, title, state, owner, data_json, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind=excluded.kind,
@@ -430,7 +448,7 @@ func (s *Store) UpsertSourceRef(ctx context.Context, nodeID, sourceID, externalI
 		return nil
 	}
 	id := stableID("ref", sourceID, externalID)
-	_, err := s.db.ExecContext(ctx, `INSERT INTO source_refs(id, node_id, source_id, external_id, url, sync_cursor, last_seen_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO source_refs(id, node_id, source_id, external_id, url, sync_cursor, last_seen_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(source_id, external_id) DO UPDATE SET
 			node_id=excluded.node_id,
@@ -447,7 +465,7 @@ func (s *Store) AddNodeToBoard(ctx context.Context, boardID, nodeID, role, local
 	if role == "" {
 		role = "card"
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO board_items(board_id, node_id, role, local_state, sort_key, data_json, updated_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO board_items(board_id, node_id, role, local_state, sort_key, data_json, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(board_id, node_id) DO UPDATE SET
 			role=excluded.role,
@@ -535,7 +553,7 @@ func (s *Store) AddEdgeWithConfidence(ctx context.Context, boardID, fromID, toID
 		EvidenceJSON: evidenceJSON,
 		ObservedAt:   nowUTC(),
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO edges(id, from_id, to_id, kind, scope_board_id, confidence, authority, evidence_json, observed_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO edges(id, from_id, to_id, kind, scope_board_id, confidence, authority, evidence_json, observed_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind=excluded.kind,
@@ -584,7 +602,7 @@ func (s *Store) ensureNodeInBoard(ctx context.Context, boardID, nodeID string) e
 
 func (s *Store) nodeExists(ctx context.Context, nodeID string) (bool, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes WHERE id = ?`, nodeID).Scan(&count); err != nil {
+	if err := s.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM nodes WHERE id = ?`, nodeID).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil
@@ -625,7 +643,7 @@ func (s *Store) availableNodeID(ctx context.Context, base string) (string, error
 
 func (s *Store) boardItemExists(ctx context.Context, boardID, nodeID string) (bool, error) {
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_items WHERE board_id = ? AND node_id = ?`, boardID, nodeID).Scan(&count); err != nil {
+	if err := s.q.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_items WHERE board_id = ? AND node_id = ?`, boardID, nodeID).Scan(&count); err != nil {
 		return false, err
 	}
 	return count > 0, nil
@@ -635,7 +653,7 @@ func (s *Store) RecordEvent(ctx context.Context, eventType, objectID string, pay
 	if len(payload) == 0 {
 		payload = []byte(`{}`)
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO events(type, object_id, data_json, observed_at)
+	_, err := s.q.ExecContext(ctx, `INSERT INTO events(type, object_id, data_json, observed_at)
 		VALUES(?, ?, ?, ?)`, eventType, objectID, string(payload), formatTime(nowUTC()))
 	return err
 }
@@ -664,13 +682,10 @@ func (s *Store) BoardList(ctx context.Context) ([]Board, error) {
 	return boards, rows.Err()
 }
 
-func (s *Store) BoardMetrics(ctx context.Context, boardID string) (BoardMetrics, error) {
-	if boardID == "" {
-		boardID = DefaultBoardID
-	}
-	var m BoardMetrics
-	var latestNode string
-	err := s.db.QueryRowContext(ctx, `SELECT
+// The queries below join source_refs on node_id; store_index_test.go checks
+// that their plans use source_refs_node instead of scanning the table.
+const (
+	boardMetricsNodesSQL = `SELECT
 			COUNT(DISTINCT n.id),
 			COUNT(DISTINCT CASE WHEN lower(n.state) NOT IN ('closed', 'done', 'merged', 'cancelled', 'canceled', 'resolved', 'rejected') THEN n.id END),
 			COUNT(DISTINCT CASE WHEN lower(n.state) IN ('closed', 'done', 'merged', 'cancelled', 'canceled', 'resolved', 'rejected') THEN n.id END),
@@ -680,7 +695,30 @@ func (s *Store) BoardMetrics(ctx context.Context, boardID string) (BoardMetrics,
 		FROM board_items bi
 		JOIN nodes n ON n.id = bi.node_id
 		LEFT JOIN source_refs sr ON sr.node_id = n.id
-		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')`, LocalSourceID, boardID).Scan(&m.Items, &m.Open, &m.Closed, &m.Local, &m.External, &latestNode)
+		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')`
+	snapshotNodesSQL = `SELECT
+			n.id, n.kind, n.title, n.state, n.owner, n.data_json, n.updated_at,
+			bi.role, bi.local_state,
+			COALESCE(sr.url, ''), COALESCE(sr.source_id, ''), COALESCE(sr.external_id, '')
+		FROM board_items bi
+		JOIN nodes n ON n.id = bi.node_id
+		LEFT JOIN source_refs sr ON sr.node_id = n.id
+		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')
+		GROUP BY n.id
+		ORDER BY n.updated_at DESC, n.id`
+	deleteSourceRefsByNodeSQL = `DELETE FROM source_refs WHERE node_id = ?`
+	boardSyncStateSQL         = `SELECT data_json, observed_at FROM events
+		WHERE type = 'depviz.board_sync.v1' AND object_id = ?
+		ORDER BY observed_at DESC, seq DESC LIMIT 1`
+)
+
+func (s *Store) BoardMetrics(ctx context.Context, boardID string) (BoardMetrics, error) {
+	if boardID == "" {
+		boardID = DefaultBoardID
+	}
+	var m BoardMetrics
+	var latestNode string
+	err := s.db.QueryRowContext(ctx, boardMetricsNodesSQL, LocalSourceID, boardID).Scan(&m.Items, &m.Open, &m.Closed, &m.Local, &m.External, &latestNode)
 	if err != nil {
 		return BoardMetrics{}, err
 	}
@@ -711,9 +749,7 @@ func (s *Store) BoardSyncState(ctx context.Context, boardID string) (time.Time, 
 	}
 	var payload string
 	var observed string
-	err := s.db.QueryRowContext(ctx, `SELECT data_json, observed_at FROM events
-		WHERE type = 'depviz.board_sync.v1' AND object_id = ?
-		ORDER BY observed_at DESC, seq DESC LIMIT 1`, boardID).Scan(&payload, &observed)
+	err := s.db.QueryRowContext(ctx, boardSyncStateSQL, boardID).Scan(&payload, &observed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return time.Time{}, "never", "", nil
 	}
@@ -1402,7 +1438,7 @@ func (s *Store) RemoveNodeFromBoard(ctx context.Context, boardID, nodeID string)
 	if isLocal {
 		var count int
 		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM board_items WHERE node_id = ?`, nodeID).Scan(&count); err == nil && count == 0 {
-			_, _ = s.db.ExecContext(ctx, `DELETE FROM source_refs WHERE node_id = ?`, nodeID)
+			_, _ = s.db.ExecContext(ctx, deleteSourceRefsByNodeSQL, nodeID)
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, nodeID)
 		}
 	}
@@ -1577,16 +1613,7 @@ func (s *Store) Snapshot(ctx context.Context, boardID string) (Snapshot, error) 
 	if err != nil {
 		return Snapshot{}, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT
-			n.id, n.kind, n.title, n.state, n.owner, n.data_json, n.updated_at,
-			bi.role, bi.local_state,
-			COALESCE(sr.url, ''), COALESCE(sr.source_id, ''), COALESCE(sr.external_id, '')
-		FROM board_items bi
-		JOIN nodes n ON n.id = bi.node_id
-		LEFT JOIN source_refs sr ON sr.node_id = n.id
-		WHERE bi.board_id = ? AND (n.archived_at IS NULL OR n.archived_at = '')
-		GROUP BY n.id
-		ORDER BY n.updated_at DESC, n.id`, boardID)
+	rows, err := s.db.QueryContext(ctx, snapshotNodesSQL, boardID)
 	if err != nil {
 		return Snapshot{}, err
 	}
